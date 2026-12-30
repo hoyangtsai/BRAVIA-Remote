@@ -44,11 +44,16 @@ final class Status: ObservableObject {
     @Published var failed = false
     @Published var message="正在連線…"
 }
+final class ToolbarButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+}
+
 struct SettingsButton: NSViewRepresentable {
     let host: Controller
 
     func makeNSView(context: Context) -> NSButton {
-        let button = NSButton(image: NSImage(systemSymbolName: "gearshape", accessibilityDescription: "App 設定")!,
+        let button = ToolbarButton(image: NSImage(systemSymbolName: "gearshape", accessibilityDescription: "App 設定")!,
                               target: host, action: #selector(Controller.showSettings(_:)))
         button.isBordered = false
         button.contentTintColor = .secondaryLabelColor
@@ -59,6 +64,20 @@ struct SettingsButton: NSViewRepresentable {
 
     func updateNSView(_ button: NSButton, context: Context) {}
 }
+struct CollapseButton: NSViewRepresentable {
+    let host: Controller
+    func makeNSView(context: Context) -> NSButton {
+        let button = ToolbarButton(image: NSImage(systemSymbolName:"minus", accessibilityDescription:"收起到選單列")!,
+                                   target:host, action:#selector(Controller.hide))
+        button.isBordered = false
+        button.contentTintColor = .secondaryLabelColor
+        button.toolTip = "收起到選單列"
+        button.setAccessibilityLabel("收起到選單列")
+        return button
+    }
+    func updateNSView(_ button: NSButton, context: Context) {}
+}
+
 struct Remote:View {
     let host:Controller
     @ObservedObject var state:Status
@@ -66,14 +85,15 @@ struct Remote:View {
         VStack(spacing:0){
             if state.mode != .desktop {
             HStack(spacing:0){
-                Button(action:host.hide){Image(systemName:"minus").frame(width:34,height:28)}.help("收起到選單列")
-                ZStack {
-                    Capsule().fill(.gray.opacity(0.55)).frame(width:38,height:4)
-                    if !state.locked { Grip() }
+                CollapseButton(host:host).frame(width:34,height:28)
+                if state.locked || state.mode == .pinned {
+                    Spacer(minLength:0)
+                } else {
+                    Grip().frame(maxWidth:.infinity).frame(height:28).help("拖曳移動視窗")
                 }
                 SettingsButton(host:host).frame(width:30,height:28)
                 Button(action:host.home){Image(systemName:"arrow.clockwise").frame(width:30,height:28)}.help("回到遙控器")
-                Button(action:host.togglePin){Image(systemName:state.mode == .pinned ? "pin.fill":"pin").frame(width:30,height:28)}.help("切換置頂")
+                Button(action:host.togglePin){Image(systemName:state.mode == .pinned ? "pin.fill":"pin").frame(width:30,height:28).contentShape(Rectangle())}.help(state.mode == .pinned ? "取消釘選" : "置頂並固定位置")
             }.buttonStyle(.plain).foregroundStyle(.secondary).frame(height:28)
             }
             if !state.message.isEmpty {
@@ -170,7 +190,7 @@ final class Controller:NSObject,NSApplicationDelegate,WKNavigationDelegate,NSWin
         let defaults = UserDefaults.standard
         state.locked = defaults.bool(forKey:"locked")
         state.mode = Mode(rawValue: defaults.integer(forKey:"mode")) ?? .desktop
-        panel.isMovable = !state.locked
+        updateMovement()
         panel.contentView=NSHostingView(rootView:Remote(host:self,state:state))
         panel.delegate = self
         item=NSStatusBar.system.statusItem(withLength:NSStatusItem.squareLength)
@@ -241,8 +261,12 @@ final class Controller:NSObject,NSApplicationDelegate,WKNavigationDelegate,NSWin
     }
     @objc func lock(){
         state.locked.toggle()
-        panel.isMovable = !state.locked
+        updateMovement()
         UserDefaults.standard.set(state.locked,forKey:"locked")
+    }
+    private func updateMovement() {
+        panel.isMovableByWindowBackground = false
+        panel.isMovable = !state.locked && state.mode != .pinned
     }
     var frameKey:String { "frame-" + String(state.mode.rawValue) }
     var chrome:CGFloat { state.mode == .desktop ? 0 : 28 }
@@ -276,30 +300,38 @@ final class Controller:NSObject,NSApplicationDelegate,WKNavigationDelegate,NSWin
         if let mode=Mode(rawValue:sender.tag-100){applyMode(mode)}
     }
     func applyMode(_ mode:Mode){
+        let preserveFrame = state.mode != mode && mode != .desktop && state.mode != .desktop
         changing=true
-        panel.orderOut(nil)
+        if !preserveFrame { panel.orderOut(nil) }
         state.mode=mode
         UserDefaults.standard.set(mode.rawValue,forKey:"mode")
         let desktop=mode == .desktop
-        NSApp.setActivationPolicy(desktop ? .accessory : .regular)
+        updateMovement()
         panel.collectionBehavior = desktop ? [.canJoinAllSpaces,.stationary,.ignoresCycle] : [.canJoinAllSpaces,.fullScreenAuxiliary]
         panel.level=mode.level
         panel.hasShadow = !desktop
-        if let saved=UserDefaults.standard.string(forKey:frameKey),
-           NSScreen.screens.contains(where:{$0.visibleFrame.contains(NSRectFromString(saved))}){
-            panel.setFrame(NSRectFromString(saved),display:true)
-        }else{fit()}
+        if !preserveFrame {
+            if let saved=UserDefaults.standard.string(forKey:frameKey),
+               NSScreen.screens.contains(where:{$0.visibleFrame.contains(NSRectFromString(saved))}){
+                panel.setFrame(NSRectFromString(saved),display:true)
+            }else{fit()}
+        }
         changing=false
         remember()
         show()
     }
     @objc func show(){
+        let policy: NSApplication.ActivationPolicy = state.mode == .desktop ? .accessory : .regular
+        if NSApp.activationPolicy() != policy { NSApp.setActivationPolicy(policy) }
         if state.mode == .desktop {panel.orderFrontRegardless();return}
         NSApp.activate(ignoringOtherApps:true)
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(web)
     }
-    @objc func hide(){panel.orderOut(nil)}
+    @objc func hide(){
+        panel.orderOut(nil)
+        if NSApp.activationPolicy() != .accessory { NSApp.setActivationPolicy(.accessory) }
+    }
     private var timeout: Timer?
     private var monitor: Timer?
     private var offlineSamples = 0
@@ -406,7 +438,10 @@ final class Controller:NSObject,NSApplicationDelegate,WKNavigationDelegate,NSWin
     }
     @objc func togglePin(){applyMode(state.mode == .pinned ? .normal : .pinned)}
     @objc func quit(){NSApp.terminate(nil)}
-    func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool{show();return true}
+    func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool{
+        show()
+        return true
+    }
     func webView(_ webView:WKWebView,didStartProvisionalNavigation navigation:WKNavigation!){
         current=navigation
         epoch += 1
