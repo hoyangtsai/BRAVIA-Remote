@@ -19,6 +19,40 @@ final class RemoteWebView: WKWebView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 final class Panel: NSWindow {
+    var desktopWidget = false
+    private var dragStart: (mouse: NSPoint, origin: NSPoint)?
+
+    func startWidgetDrag(_ event: NSEvent) {
+        guard desktopWidget, isMovable else { return }
+        dragStart = (convertPoint(toScreen: event.locationInWindow), frame.origin)
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown {
+            dragStart = nil
+            // Intercept before WebKit can dispatch a TV command.
+            if desktopWidget && event.modifierFlags.contains(.option) {
+                startWidgetDrag(event)
+                return
+            }
+        }
+        if let start = dragStart {
+            switch event.type {
+            case .leftMouseDragged:
+                guard desktopWidget, isMovable else { return }
+                let point = convertPoint(toScreen: event.locationInWindow)
+                setFrameOrigin(NSPoint(x: start.origin.x + point.x - start.mouse.x,
+                                       y: start.origin.y + point.y - start.mouse.y))
+                return
+            case .leftMouseUp:
+                dragStart = nil
+                return
+            default: break
+            }
+        }
+        super.sendEvent(event)
+    }
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 }
@@ -26,7 +60,15 @@ final class Handle: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) {
         guard window?.isMovable == true else { return }
-        window?.performDrag(with:event)
+        if let panel = window as? Panel, panel.desktopWidget {
+            panel.startWidgetDrag(event)
+        } else {
+            window?.performDrag(with:event)
+        }
+    }
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if window?.isMovable == true { addCursorRect(bounds, cursor: .openHand) }
     }
 }
 struct Grip: NSViewRepresentable {
@@ -110,7 +152,11 @@ struct Remote:View {
             Page(web:host.web).frame(maxWidth:.infinity,maxHeight:.infinity)
                 .overlay(alignment:.topLeading) {
                     if state.mode == .desktop && !state.locked && state.message.isEmpty {
-                        Grip().frame(width:135,height:25).help("拖曳移動桌面小工具")
+                        GeometryReader { area in
+                            // Reserve the power button and the first row of shortcuts.
+                            Grip().frame(width: area.size.width * 0.74, height: area.size.height * 0.16)
+                                .help("拖曳移動，或按住 ⌥ 從任意位置拖曳")
+                        }
                     }
                 }
         }.background(Color(red:0.04,green:0.04,blue:0.05)).clipShape(RoundedRectangle(cornerRadius:14)).preferredColorScheme(.dark)
@@ -265,6 +311,7 @@ final class Controller:NSObject,NSApplicationDelegate,WKNavigationDelegate,NSWin
         UserDefaults.standard.set(state.locked,forKey:"locked")
     }
     private func updateMovement() {
+        panel.desktopWidget = state.mode == .desktop
         panel.isMovableByWindowBackground = false
         panel.isMovable = !state.locked && state.mode != .pinned
     }
@@ -275,8 +322,18 @@ final class Controller:NSObject,NSApplicationDelegate,WKNavigationDelegate,NSWin
         if !changing {UserDefaults.standard.set(NSStringFromRect(panel.frame),forKey:frameKey)}
     }
     func windowDidMove(_ notification: Notification){remember()}
+    private func reachable(_ frame: NSRect) -> Bool {
+        NSScreen.screens.contains { screen in
+            if state.mode != .desktop { return screen.visibleFrame.contains(frame) }
+            // Allow a widget across displays or partly behind the Dock.
+            let grip = NSRect(x:frame.minX, y:frame.maxY-frame.height*0.16,
+                              width:frame.width*0.74, height:frame.height*0.16)
+            let visible = screen.visibleFrame.intersection(grip)
+            return visible.width >= 44 && visible.height >= 24
+        }
+    }
     func applicationDidChangeScreenParameters(_ notification:Notification){
-        if !NSScreen.screens.contains(where:{$0.visibleFrame.contains(panel.frame)}) {fit()}
+        if !reachable(panel.frame) {fit()}
     }
     func place(_ width:CGFloat, in f:NSRect, around center:NSPoint){
         let w=min(max(200,width),min(f.width-20,floor((f.height-20-chrome)*813/1933)))
@@ -312,7 +369,7 @@ final class Controller:NSObject,NSApplicationDelegate,WKNavigationDelegate,NSWin
         panel.hasShadow = !desktop
         if !preserveFrame {
             if let saved=UserDefaults.standard.string(forKey:frameKey),
-               NSScreen.screens.contains(where:{$0.visibleFrame.contains(NSRectFromString(saved))}){
+               reachable(NSRectFromString(saved)){
                 panel.setFrame(NSRectFromString(saved),display:true)
             }else{fit()}
         }
